@@ -1,0 +1,7 @@
+fastf1>=3.4
+clickhouse-connect>=0.7
+pandas>=2.0
+numpy>=1.24
+requests>=2.31
+# only needed for `live_standings.py openf1` (real live data via OpenF1 MQTT, paid)
+paho-mqtt>=2.0

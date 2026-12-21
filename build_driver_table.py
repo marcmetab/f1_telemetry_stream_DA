@@ -19,6 +19,7 @@ import datetime as dt
 import logging
 import os
 import sys
+import time
 
 import pandas as pd
 import requests
@@ -74,10 +75,17 @@ ORDER BY (season, driver_number)
 # --------------------------------------------------------------------------- fetch
 
 
-def jolpica(path: str) -> dict:
-    r = requests.get(f"{JOLPICA}/{path}", params={"limit": 100}, timeout=30)
-    r.raise_for_status()
-    return r.json()["MRData"]
+def jolpica(path: str, tries: int = 6) -> dict:
+    """GET from Jolpica, backing off on 429 (its rate limit is shared with FastF1's own calls)."""
+    for attempt in range(tries):
+        r = requests.get(f"{JOLPICA}/{path}", params={"limit": 100}, timeout=30)
+        if r.status_code == 429 and attempt < tries - 1:
+            wait = int(r.headers.get("Retry-After", 0) or 0) or 5 * 2 ** attempt
+            log.info("Jolpica rate limit, retrying %s in %ss", path, wait)
+            time.sleep(wait)
+            continue
+        r.raise_for_status()
+        return r.json()["MRData"]
 
 
 def fetch_race_results(season: int) -> pd.DataFrame:
@@ -205,10 +213,11 @@ def main():
     fastf1.Cache.enable_cache(args.cache)
 
     host = os.environ.get("CLICKHOUSE_HOST") or sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
+    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
     client = clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443)),
+        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
         username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=True)
+        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
 
     res = fetch_race_results(args.season)
     bio, standings = fetch_jolpica(args.season)

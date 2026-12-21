@@ -156,10 +156,11 @@ VIEWS = [
 
 def connect():
     host = os.environ.get("CLICKHOUSE_HOST") or sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
+    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
     return clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443)),
+        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
         username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=True)
+        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
 
 
 def setup(ch):
