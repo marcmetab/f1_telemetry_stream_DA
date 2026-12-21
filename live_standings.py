@@ -2,7 +2,7 @@
 """
 live_standings.py - Championship standings (final + live) for the F1 data app.
 
-Creates in ClickHouse (database f1):
+Creates in ClickHouse or PostgreSQL (database / schema f1, see db.py):
   Views over the data you already loaded
     v_session_points                 points per driver per Race/Sprint (fills gaps where points are NULL)
     v_driver_standings               final/current driver standings per season
@@ -22,9 +22,9 @@ Modes
   python live_standings.py openf1                                  # real live data via OpenF1 MQTT (paid)
   python live_standings.py clear                                   # delete all live data
 
-Env: CLICKHOUSE_HOST, CLICKHOUSE_PASSWORD (+ CLICKHOUSE_USER, CLICKHOUSE_PORT)
+Env: DB_TYPE and the connection settings in db.py (./install.sh writes them to .env)
      OPENF1_USERNAME, OPENF1_PASSWORD for openf1 mode
-Deps: pip install clickhouse-connect requests paho-mqtt   (paho only needed for openf1)
+Deps: pip install -r requirements.txt   (paho-mqtt only needed for openf1)
 """
 from __future__ import annotations
 
@@ -38,10 +38,10 @@ import sys
 import threading
 import time
 
-import clickhouse_connect
 import requests
 
-DB = os.environ.get("CLICKHOUSE_DB", "f1")
+from db import DB, FINAL, KIND, connect
+
 log = logging.getLogger("live")
 
 RACE_PTS = "[25,18,15,12,10,8,6,4,2,1]"
@@ -239,18 +239,186 @@ VIEWS = [
     WHERE team != ''""",
 ]
 
+# PostgreSQL versions of VIEWS: same names and columns.
+PG_RACE_PTS = "ARRAY" + RACE_PTS
+PG_SPRINT_PTS = "ARRAY" + SPRINT_PTS
 
-def connect():
-    host = os.environ.get("CLICKHOUSE_HOST") or sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
-    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
-    return clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
-        username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
+
+def pg_latest(col, order="start_utc", alias=""):
+    """ClickHouse argMax(col, order) -> value of col on the row with the latest `order`."""
+    return f"(array_agg({alias}{col} ORDER BY {alias}{order} DESC))[1]"
+
+
+def pg_color(col, empty="''"):
+    return (f"CASE WHEN coalesce({col}, '') = '' THEN {empty} WHEN {col} LIKE '#%' THEN {col} "
+            f"ELSE '#' || {col} END")
+
+
+PG_VIEWS = [
+    f"""CREATE OR REPLACE VIEW {DB}.v_session_points AS
+    SELECT s.year AS year, s.round AS round, s.session_id AS session_id, s.session_name AS session_name,
+           s.event_name AS event_name, s.start_utc AS start_utc,
+           r.driver_number AS driver_number, r.abbreviation AS driver, r.full_name AS driver_full,
+           coalesce(r.team_name, '') AS team,
+           {pg_color('r.team_color')} AS team_color,
+           r.position AS finish_position, r.grid_position AS grid_position,
+           coalesce(r.points::float8,
+               (CASE WHEN s.session_name = 'Race'
+                     THEN ({PG_RACE_PTS})[least(coalesce(r.position, 99), 99)::int]
+                     ELSE ({PG_SPRINT_PTS})[least(coalesce(r.position, 99), 99)::int] END)::float8,
+               0) AS pts,
+           r.points IS NULL AS pts_estimated
+    FROM {DB}.results AS r
+    INNER JOIN {DB}.sessions AS s ON r.session_id = s.session_id
+    WHERE s.session_name IN ('Race', 'Sprint')""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_driver_standings AS
+    SELECT year,
+           row_number() OVER (PARTITION BY year ORDER BY points DESC, wins DESC, podiums DESC) AS position,
+           driver, driver_number, driver_full, team, team_color, teams,
+           points, wins, podiums, sprint_wins, races, last_round
+    FROM (
+        SELECT year, driver,
+               {pg_latest('driver_number')} AS driver_number,
+               {pg_latest('driver_full')}   AS driver_full,
+               {pg_latest('team')}          AS team,
+               {pg_latest('team_color')}    AS team_color,
+               array_agg(DISTINCT team)     AS teams,
+               sum(pts)                                                             AS points,
+               count(*) FILTER (WHERE session_name = 'Race' AND finish_position = 1)   AS wins,
+               count(*) FILTER (WHERE session_name = 'Race' AND finish_position <= 3)  AS podiums,
+               count(*) FILTER (WHERE session_name = 'Sprint' AND finish_position = 1) AS sprint_wins,
+               count(*) FILTER (WHERE session_name = 'Race')                          AS races,
+               max(round)                                                             AS last_round
+        FROM {DB}.v_session_points
+        GROUP BY year, driver) AS d""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_constructor_standings AS
+    SELECT year,
+           row_number() OVER (PARTITION BY year ORDER BY points DESC, wins DESC, podiums DESC) AS position,
+           team, team_color, drivers, points, wins, podiums, last_round
+    FROM (
+        SELECT year, team,
+               {pg_latest('team_color')}                                             AS team_color,
+               array_agg(DISTINCT driver)                                            AS drivers,
+               sum(pts)                                                              AS points,
+               count(*) FILTER (WHERE session_name = 'Race' AND finish_position = 1)  AS wins,
+               count(*) FILTER (WHERE session_name = 'Race' AND finish_position <= 3) AS podiums,
+               max(round)                                                            AS last_round
+        FROM {DB}.v_session_points
+        GROUP BY year, team) AS c""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_driver_standings_by_round AS
+    SELECT year, round, event_name, driver, team, team_color, round_points, points,
+           row_number() OVER (PARTITION BY year, round ORDER BY points DESC) AS position
+    FROM (
+        SELECT year, round, event_name, driver, team, team_color, round_points,
+               sum(round_points) OVER (PARTITION BY year, driver ORDER BY round
+                                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS points
+        FROM (
+            SELECT year, round, min(event_name) AS event_name, driver,
+                   {pg_latest('team')} AS team, {pg_latest('team_color')} AS team_color,
+                   sum(pts) AS round_points
+            FROM {DB}.v_session_points
+            GROUP BY year, round, driver) AS a) AS b""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_live_driver_standings AS
+    WITH
+    cur AS (SELECT live_session_key, year, session_type, event_name, status, start_utc,
+                   laps_completed, total_laps, updated_at
+            FROM {DB}.live_session ORDER BY updated_at DESC LIMIT 1),
+    base AS (SELECT p.driver AS driver,
+                    {pg_latest('driver_number', alias='p.')} AS base_number,
+                    {pg_latest('driver_full', alias='p.')}   AS b_full,
+                    {pg_latest('team', alias='p.')}          AS b_team,
+                    {pg_latest('team_color', alias='p.')}    AS b_color,
+                    sum(p.pts)                               AS base_points,
+                    count(*) FILTER (WHERE p.session_name = 'Race' AND p.finish_position = 1) AS wins
+             FROM {DB}.v_session_points AS p CROSS JOIN cur
+             WHERE p.year = cur.year AND p.start_utc < cur.start_utc
+             GROUP BY p.driver),
+    latest AS (SELECT DISTINCT ON (e.driver_number)
+                      e.driver_number AS driver_number, e.position AS live_position, e.ts AS last_update
+               FROM {DB}.live_position_events AS e
+               WHERE e.live_session_key = (SELECT live_session_key FROM cur)
+               ORDER BY e.driver_number, e.ts DESC),
+    live AS (SELECT CASE WHEN coalesce(d.driver, '') <> '' THEN d.driver ELSE coalesce(bm.driver, '') END AS driver,
+                    l.driver_number AS live_number, l.live_position AS live_position,
+                    l.last_update AS last_update,
+                    coalesce(d.driver_full, '') AS l_full, coalesce(d.team, '') AS l_team,
+                    coalesce(d.team_color, '') AS l_color,
+                    (CASE WHEN l.live_position BETWEEN 1 AND 10 THEN
+                          CASE WHEN (SELECT session_type FROM cur) = 'Sprint'
+                               THEN ({PG_SPRINT_PTS})[l.live_position]
+                               ELSE ({PG_RACE_PTS})[l.live_position] END
+                          ELSE 0 END)::float8 AS live_points
+             FROM latest AS l
+             LEFT JOIN (SELECT * FROM {DB}.live_drivers
+                        WHERE live_session_key = (SELECT live_session_key FROM cur)) AS d
+                    ON d.driver_number = l.driver_number
+             LEFT JOIN base AS bm ON bm.base_number = l.driver_number),
+    merged AS (SELECT CASE WHEN coalesce(b.driver, '') <> '' THEN b.driver ELSE coalesce(lv.driver, '') END AS driver,
+                      CASE WHEN coalesce(lv.live_number, 0) > 0 THEN lv.live_number
+                           ELSE coalesce(b.base_number, 0) END AS driver_number,
+                      CASE WHEN coalesce(lv.l_full, '') <> '' THEN lv.l_full ELSE coalesce(b.b_full, '') END AS driver_full,
+                      CASE WHEN coalesce(lv.l_team, '') <> '' THEN lv.l_team ELSE coalesce(b.b_team, '') END AS team,
+                      CASE WHEN coalesce(lv.l_color, '') NOT IN ('', '#') THEN lv.l_color
+                           ELSE coalesce(b.b_color, '') END AS team_color,
+                      coalesce(b.base_points, 0) AS points_before,
+                      coalesce(lv.live_points, 0) AS live_points,
+                      coalesce(b.base_points, 0) + coalesce(lv.live_points, 0) AS points,
+                      lv.live_position AS live_position,
+                      coalesce(b.wins, 0) + CASE WHEN (SELECT session_type FROM cur) = 'Race'
+                                                  AND coalesce(lv.live_position, 0) = 1 THEN 1 ELSE 0 END AS wins,
+                      lv.last_update AS last_update
+               FROM base AS b FULL OUTER JOIN live AS lv ON b.driver = lv.driver)
+    SELECT row_number() OVER (ORDER BY points DESC, wins DESC)                AS position,
+           row_number() OVER (ORDER BY points_before DESC, wins DESC)         AS position_before,
+           (row_number() OVER (ORDER BY points_before DESC, wins DESC)
+            - row_number() OVER (ORDER BY points DESC, wins DESC))::int       AS positions_gained,
+           driver, driver_number, driver_full, team, team_color,
+           points_before, live_points, points, live_position, wins, last_update,
+           (SELECT live_session_key FROM cur) AS live_session_key,
+           (SELECT event_name FROM cur)       AS event_name,
+           (SELECT session_type FROM cur)     AS session_type,
+           (SELECT status FROM cur)           AS status,
+           (SELECT laps_completed FROM cur)   AS laps_completed,
+           (SELECT total_laps FROM cur)       AS total_laps
+    FROM merged
+    WHERE driver <> ''""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_live_constructor_standings AS
+    WITH
+    cur AS (SELECT year, start_utc FROM {DB}.live_session ORDER BY updated_at DESC LIMIT 1),
+    base AS (SELECT p.team AS team, {pg_latest('team_color', alias='p.')} AS b_color,
+                    sum(p.pts) AS base_points,
+                    count(*) FILTER (WHERE p.session_name = 'Race' AND p.finish_position = 1) AS wins
+             FROM {DB}.v_session_points AS p CROSS JOIN cur
+             WHERE p.year = cur.year AND p.start_utc < cur.start_utc
+             GROUP BY p.team),
+    live AS (SELECT team, min(team_color) AS l_color, sum(live_points) AS live_points,
+                    count(*) FILTER (WHERE live_position = 1 AND session_type = 'Race') AS live_wins,
+                    array_agg(driver) AS drivers, max(last_update) AS last_update
+             FROM {DB}.v_live_driver_standings GROUP BY team)
+    SELECT row_number() OVER (ORDER BY points DESC, wins DESC)        AS position,
+           row_number() OVER (ORDER BY points_before DESC, wins DESC) AS position_before,
+           (row_number() OVER (ORDER BY points_before DESC, wins DESC)
+            - row_number() OVER (ORDER BY points DESC, wins DESC))::int AS positions_gained,
+           team, team_color, drivers, points_before, live_points, points, wins, last_update
+    FROM (SELECT CASE WHEN coalesce(b.team, '') <> '' THEN b.team ELSE coalesce(l.team, '') END AS team,
+                 CASE WHEN coalesce(l.l_color, '') NOT IN ('', '#') THEN l.l_color
+                      ELSE coalesce(b.b_color, '') END AS team_color,
+                 l.drivers AS drivers,
+                 coalesce(b.base_points, 0) AS points_before, coalesce(l.live_points, 0) AS live_points,
+                 coalesce(b.base_points, 0) + coalesce(l.live_points, 0) AS points,
+                 coalesce(b.wins, 0) + coalesce(l.live_wins, 0) AS wins, l.last_update AS last_update
+          FROM base AS b FULL OUTER JOIN live AS l ON b.team = l.team) AS x
+    WHERE team <> ''""",
+]
 
 
 def setup(ch):
-    for sql in TABLES + VIEWS:
+    for sql in TABLES + (PG_VIEWS if KIND == "postgres" else VIEWS):
         ch.command(sql)
     log.info("tables and views ready in %s", DB)
 
@@ -287,7 +455,7 @@ def insert_drivers(ch, key, rows):
 
 def replay(ch, session_id: int, speed: float):
     """Re-play a race already loaded by f1_to_clickhouse.py, lap by lap, as if it were live."""
-    s = ch.query(f"SELECT year, event_name, session_name, start_utc FROM {DB}.sessions FINAL "
+    s = ch.query(f"SELECT year, event_name, session_name, start_utc FROM {DB}.sessions {FINAL} "
                  f"WHERE session_id = {session_id}").result_rows
     if not s:
         sys.exit(f"session {session_id} not found in {DB}.sessions")
@@ -296,10 +464,10 @@ def replay(ch, session_id: int, speed: float):
         sys.exit(f"session {session_id} is a {stype}; replay needs a Race or Sprint")
     key = f"replay-{session_id}"
 
-    res = ch.query(f"SELECT driver_number, abbreviation, full_name, ifNull(team_name,''), "
-                   f"ifNull(team_color,''), grid_position, position FROM {DB}.results FINAL "
+    res = ch.query(f"SELECT driver_number, abbreviation, full_name, coalesce(team_name,''), "
+                   f"coalesce(team_color,''), grid_position, position FROM {DB}.results {FINAL} "
                    f"WHERE session_id = {session_id}").result_rows
-    laps = ch.query(f"SELECT lap_number, driver_number, position, lap_time_ms FROM {DB}.laps FINAL "
+    laps = ch.query(f"SELECT lap_number, driver_number, position, lap_time_ms FROM {DB}.laps {FINAL} "
                     f"WHERE session_id = {session_id} AND position IS NOT NULL "
                     f"ORDER BY lap_number").result_rows
     if not laps:

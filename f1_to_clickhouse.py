@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-f1_to_clickhouse.py - Load FastF1 data (plus optional OpenF1 team radio) into ClickHouse.
+f1_to_clickhouse.py - Load FastF1 data (plus optional OpenF1 team radio) into ClickHouse or PostgreSQL.
 
-Tables created in database `f1` (override with CLICKHOUSE_DB):
+DB_TYPE=clickhouse (default) or postgres picks the database; see db.py for the connection settings.
+Tables created in database `f1` (ClickHouse, override with CLICKHOUSE_DB) or schema `f1` (PostgreSQL,
+override with F1_SCHEMA):
   sessions         one row per session (year, round, GP, session type, rules era)
   results          classification / driver + team info per session
   laps             every lap: times, sectors, speed traps, tyre compound/age, pit times
@@ -17,12 +19,10 @@ Tables created in database `f1` (override with CLICKHOUSE_DB):
   team_radio       OpenF1 team radio clip URLs (2023+, optional --radio)
   load_log         which sessions are loaded, so re-runs skip / resume
 
-Usage:
-  pip install fastf1 clickhouse-connect requests
-  export CLICKHOUSE_HOST=your-instance.region.aws.clickhouse.cloud
-  export CLICKHOUSE_PASSWORD='...'            # CLICKHOUSE_USER defaults to "default"
-  python f1_to_clickhouse.py --years 2024 --events Bahrain --sessions Q R     # quick test
-  python f1_to_clickhouse.py --years 2018-2026 --radio                       # everything
+Usage (./install.sh and ./load.sh do this for you; settings come from .env):
+  python f1_to_clickhouse.py --years 2024 --events Bahrain --sessions Q R --estimate   # size only
+  python f1_to_clickhouse.py --years 2024 --events Bahrain --sessions Q R             # quick test
+  python f1_to_clickhouse.py --years 2018-2026 --radio                               # everything
 """
 from __future__ import annotations
 
@@ -37,9 +37,8 @@ import numpy as np
 import pandas as pd
 import requests
 import fastf1
-import clickhouse_connect
+from db import DB, FINAL, KIND, connect, human
 
-DB = os.environ.get("CLICKHOUSE_DB", "f1")
 log = logging.getLogger("f1load")
 
 # --------------------------------------------------------------------------- schema
@@ -509,46 +508,79 @@ SESSION_ALIASES = {"FP1": "Practice 1", "FP2": "Practice 2", "FP3": "Practice 3"
                    "S": "Sprint", "R": "Race"}
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--years", default="2018-2026", help="e.g. 2024 or 2018-2026 or 2019,2023,2026")
-    ap.add_argument("--events", nargs="*", help="filter by event/location/country substring, e.g. Bahrain Monza")
-    ap.add_argument("--sessions", nargs="*",
-                    help="only these sessions: FP1 FP2 FP3 Q SQ S R (default: all)")
-    ap.add_argument("--no-telemetry", action="store_true", help="skip car/position telemetry (fast, small)")
-    ap.add_argument("--lap-telemetry", choices=["fastest", "all", "none"], default="fastest",
-                    help="merged per-lap telemetry with g-force: fastest lap per driver (default), all laps, or none")
-    ap.add_argument("--radio", action="store_true", help="also load OpenF1 team radio (2023+)")
-    ap.add_argument("--reload", action="store_true", help="reload sessions already marked ok")
-    ap.add_argument("--cache", default=os.path.expanduser("~/.fastf1_cache"))
-    ap.add_argument("-v", "--verbose", action="store_true")
-    args = ap.parse_args()
+# --------------------------------------------------------------------------- size estimate
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
-    logging.getLogger("fastf1").setLevel(logging.WARNING)
+# Rough telemetry rows (car_telemetry + position_data) per session when nothing comparable is loaded
+# yet. Measured: 2024 Sao Paulo race = 1.83M rows. FastF1 streams the whole live-timing window, so
+# a 1-hour session still has a good share of a race's rows. Replaced by real averages once loaded.
+DEFAULT_TELEMETRY_ROWS = {"Race": 1_830_000, "Sprint": 900_000, "Qualifying": 1_100_000,
+                          "Sprint Qualifying": 900_000, "Sprint Shootout": 900_000}
+DEFAULT_PRACTICE_ROWS = 1_100_000
+OTHER_ROWS = 3_000                   # results, laps, weather, race control ... per session
+LAP_TELEMETRY_ROWS = {"fastest": 11_000, "all": 600_000, "none": 0}   # per session
+BYTES_PER_ROW = {"clickhouse": 20, "postgres": 150}     # on disk incl. indexes, measured
+DOWNLOAD_MB = {"telemetry": 100, "no-telemetry": 15}    # FastF1 download per session (cached)
+SECONDS_PER_SESSION = {"telemetry": 60, "no-telemetry": 15}
 
-    os.makedirs(args.cache, exist_ok=True)
-    fastf1.Cache.enable_cache(args.cache)
 
-    host = os.environ.get("CLICKHOUSE_HOST")
-    if not host:
-        sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
-    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
-    client = clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
-        username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure,
-    )
-    for stmt in DDL:
-        client.command(stmt)
+def estimate(client, plan, args):
+    """Print what a load would add, before loading it."""
+    observed, bytes_per_row = {}, BYTES_PER_ROW[KIND]
+    try:
+        for name, rows in client.query(f"""
+                SELECT s.session_name, avg(l.car_rows + l.pos_rows)
+                FROM {DB}.load_log AS l {FINAL} JOIN {DB}.sessions AS s {FINAL} ON s.session_id = l.session_id
+                WHERE l.status = 'ok' AND l.car_rows > 0 GROUP BY s.session_name""").result_rows:
+            observed[name] = int(rows)
+        sizes = {t: (r, b) for t, r, b in client.table_sizes()}
+        tel_rows = sum(sizes.get(t, (0, 0))[0] for t in ("car_telemetry", "position_data"))
+        tel_bytes = sum(sizes.get(t, (0, 0))[1] for t in ("car_telemetry", "position_data"))
+        if tel_rows > 500_000:
+            bytes_per_row = tel_bytes / tel_rows
+    except Exception:
+        pass                                            # nothing loaded yet: use the defaults
 
-    log_rows = client.query(f"SELECT session_id, status FROM {DB}.load_log FINAL").result_rows
+    mode = "no-telemetry" if args.no_telemetry else "telemetry"
+    total_rows = 0
+    print(f"\n{len(plan)} session(s) to load into {'PostgreSQL' if KIND == 'postgres' else 'ClickHouse'} ({DB}):\n")
+    for year, rnd, _, name, _, ev, sid in plan:
+        tel = 0
+        if not args.no_telemetry:
+            tel = observed.get(name) or DEFAULT_TELEMETRY_ROWS.get(name, DEFAULT_PRACTICE_ROWS)
+            tel += LAP_TELEMETRY_ROWS[args.lap_telemetry]
+        rows = tel + OTHER_ROWS
+        total_rows += rows
+        if len(plan) <= 40:
+            print(f"  {year} R{rnd:02d} {ev['EventName'][:30]:<30} {name:<18} ~{rows / 1e6:5.2f}M rows")
+    if len(plan) > 40:                                  # summarise instead of listing every session
+        events = {(p[0], p[1]) for p in plan}
+        by_type = pd.Series([p[3] for p in plan]).value_counts()
+        print(f"  {len(events)} events, {len(plan)} sessions:")
+        for name, n in by_type.items():
+            print(f"    {n:4d} x {name}")
+    basis = "averages of sessions already loaded" if observed else "typical sizes"
+    print(f"\n  Total:     ~{total_rows / 1e6:,.1f}M rows, ~{human(total_rows * bytes_per_row)} in the database"
+          f"\n  Download:  ~{human(len(plan) * DOWNLOAD_MB[mode] * 1024 ** 2)} into the FastF1 cache ({args.cache})"
+          f"\n  Time:      ~{max(1, round(len(plan) * SECONDS_PER_SESSION[mode] / 60))} min, more if Formula 1's servers are slow"
+          f"\n  (Estimate from {basis}; actual sizes vary by session length.)\n")
+
+
+# --------------------------------------------------------------------------- main
+
+
+def plan_sessions(client, args):
+    """Sessions matching the filters that have happened and aren't loaded yet."""
+    log_rows = []
+    try:
+        log_rows = client.query(f"SELECT session_id, status FROM {DB}.load_log {FINAL}").result_rows
+    except Exception:
+        pass                                            # first run: no load_log yet
     attempted = {r[0] for r in log_rows}
     done = set() if args.reload else {r[0] for r in log_rows if r[1] == "ok"}
     wanted = {SESSION_ALIASES.get(x.upper(), x) for x in args.sessions} if args.sessions else None
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
 
+    plan, skipped = [], 0
     for year in parse_years(args.years):
         sched = fastf1.get_event_schedule(year, include_testing=False)
         for _, ev in sched.iterrows():
@@ -568,24 +600,70 @@ def main():
                     continue                                # hasn't happened / data not published yet
                 sid = year * 1000 + rnd * 10 + n
                 if sid in done:
+                    skipped += 1
                     continue
-                for attempt in range(3):
-                    try:
-                        load_session(client, year, rnd, n, name, start, ev, args,
-                                     wipe=(sid in attempted) or attempt > 0)
-                        break
-                    except KeyboardInterrupt:
-                        raise
-                    except Exception as e:
-                        log.warning("FAIL %s R%02d %s (attempt %d): %s", year, rnd, name, attempt + 1, e)
-                        if attempt == 2:
-                            insert(client, "load_log", pd.DataFrame([{
-                                "session_id": sid, "status": "failed", "detail": str(e)[:500],
-                                "car_rows": 0, "pos_rows": 0}]))
-                        else:
-                            time.sleep(30 * (attempt + 1))
+                plan.append((year, rnd, n, name, start, ev, sid))
+    if skipped:
+        log.info("%d matching session(s) already loaded - skipping (use --reload to load again)", skipped)
+    return plan, attempted
 
-    log.info("Done. Check progress with: SELECT status, count() FROM %s.load_log FINAL GROUP BY status", DB)
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--years", default="2018-2026", help="e.g. 2024 or 2018-2026 or 2019,2023,2026")
+    ap.add_argument("--events", nargs="*", help="filter by event/location/country substring, e.g. Bahrain Monza")
+    ap.add_argument("--sessions", nargs="*",
+                    help="only these sessions: FP1 FP2 FP3 Q SQ S R (default: all)")
+    ap.add_argument("--no-telemetry", action="store_true", help="skip car/position telemetry (fast, small)")
+    ap.add_argument("--lap-telemetry", choices=["fastest", "all", "none"], default="fastest",
+                    help="merged per-lap telemetry with g-force: fastest lap per driver (default), all laps, or none")
+    ap.add_argument("--radio", action="store_true", help="also load OpenF1 team radio (2023+)")
+    ap.add_argument("--reload", action="store_true", help="reload sessions already marked ok")
+    ap.add_argument("--estimate", action="store_true", help="only show what would be loaded and its size")
+    ap.add_argument("--cache", default=os.path.expanduser("~/.fastf1_cache"))
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("fastf1").setLevel(logging.WARNING)
+
+    os.makedirs(args.cache, exist_ok=True)
+    fastf1.Cache.enable_cache(args.cache)
+
+    client = connect()
+    plan, attempted = plan_sessions(client, args)
+    if args.estimate:
+        if plan:
+            estimate(client, plan, args)
+        else:
+            print("\nNothing to load: every matching session is already loaded (or hasn't happened yet).\n")
+        return
+
+    for stmt in DDL:
+        client.command(stmt)
+
+    for year, rnd, n, name, start, ev, sid in plan:
+        for attempt in range(3):
+            try:
+                load_session(client, year, rnd, n, name, start, ev, args,
+                             wipe=(sid in attempted) or attempt > 0)
+                break
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                log.warning("FAIL %s R%02d %s (attempt %d): %s", year, rnd, name, attempt + 1, e)
+                if attempt == 2:
+                    insert(client, "load_log", pd.DataFrame([{
+                        "session_id": sid, "status": "failed", "detail": str(e)[:500],
+                        "car_rows": 0, "pos_rows": 0}]))
+                else:
+                    time.sleep(30 * (attempt + 1))
+
+    if KIND == "postgres" and plan:
+        client.command(f"ANALYZE {DB}.car_telemetry")   # fresh planner stats + row counts for status
+        client.command(f"ANALYZE {DB}.position_data")
+    log.info("Done. Check progress with: ./load.sh status")
 
 
 if __name__ == "__main__":

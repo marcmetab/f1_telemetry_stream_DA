@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# install.sh - set up the Python environment, save your credentials and check the ClickHouse connection.
+# install.sh - set up the Python environment, choose ClickHouse or PostgreSQL, save your credentials
+#              and check the database connection.
 #
 #   ./install.sh              create .venv, install requirements, ask for credentials (first run), test the connection
 #   ./install.sh --configure  ask for credentials again (current values are the defaults) and test the connection
@@ -53,36 +54,85 @@ configure() {
 
   # current values are the defaults
   if [ -f .env ]; then set -a; . ./.env; set +a; fi
-  local host=${CLICKHOUSE_HOST:-} port=${CLICKHOUSE_PORT:-} user=${CLICKHOUSE_USER:-default}
-  local password=${CLICKHOUSE_PASSWORD:-} db=${CLICKHOUSE_DB:-f1} secure=${CLICKHOUSE_SECURE:-true}
+  local dbtype=${DB_TYPE:-clickhouse}
   local f1_user=${F1_USERNAME:-} f1_pass=${F1_PASSWORD:-}
   local of1_user=${OPENF1_USERNAME:-} of1_pass=${OPENF1_PASSWORD:-}
-  [ "$host" = "$PLACEHOLDER_HOST" ] && host=""
 
   echo
-  say "ClickHouse connection"
-  echo "  ClickHouse Cloud: open your service, click Connect, and choose HTTPS to see the host, user and password."
+  say "Database"
+  echo "  1) ClickHouse  (ClickHouse Cloud or self-hosted; best for large telemetry loads)"
+  echo "  2) PostgreSQL"
+  local choice def=1
+  [ "$dbtype" = postgres ] && def=2
+  while :; do
+    ask choice "Load the data into" "$def"
+    case "$choice" in 1|clickhouse|ClickHouse) dbtype=clickhouse; break ;;
+                      2|postgres|postgresql|PostgreSQL) dbtype=postgres; break ;; esac
+    echo "  Enter 1 or 2."
+  done
+
+  local host port user password db secure sslmode schema
+  if [ "$dbtype" = clickhouse ]; then
+    host=${CLICKHOUSE_HOST:-} port=${CLICKHOUSE_PORT:-} user=${CLICKHOUSE_USER:-default}
+    password=${CLICKHOUSE_PASSWORD:-} db=${CLICKHOUSE_DB:-f1} secure=${CLICKHOUSE_SECURE:-true}
+    [ "$host" = "$PLACEHOLDER_HOST" ] && host=""
+    echo
+    say "ClickHouse connection"
+    echo "  ClickHouse Cloud: open your service, click Connect, and choose HTTPS to see the host, user and password."
+  else
+    host=${PGHOST:-} port=${PGPORT:-} user=${PGUSER:-postgres}
+    password=${PGPASSWORD:-} db=${PGDATABASE:-postgres} sslmode=${PGSSLMODE:-prefer} schema=${F1_SCHEMA:-f1}
+    echo
+    say "PostgreSQL connection"
+    echo "  Use a user that can create a schema, tables and views in the database you pick."
+  fi
+
   while :; do
     ask host "Host" "${host:-required}"
     [ "$host" != "required" ] && [ -n "$host" ] && break
     echo "  The host is required."
   done
-  # accept a pasted URL: strip https://, any path, and take the port if given
-  host=${host#*://}; host=${host%%/*}
+  # accept a pasted URL (https://host:port/, postgresql://user:pass@host:port/db?sslmode=...):
+  # keep the host, and take the port, user and database from it when given
+  host=${host#*://}; host=${host%%\?*}
+  if [[ "$host" == *@* ]]; then
+    local creds=${host%@*}; host=${host##*@}
+    [ "$dbtype" = postgres ] && user=${creds%%:*}
+  fi
+  if [[ "$host" == */* ]]; then
+    local path=${host#*/}; host=${host%%/*}
+    [ "$dbtype" = postgres ] && [ -n "$path" ] && db=${path%%/*}
+  fi
   if [[ "$host" == *:* ]]; then port=${host##*:}; host=${host%%:*}; fi
+  local is_local=n
+  case "$host" in localhost|127.0.0.1|host.docker.internal) is_local=y ;; esac
 
-  local tls_default=y
-  case "$host" in localhost|127.0.0.1|host.docker.internal) tls_default=n ;; esac
-  case "$(printf '%s' "$secure" | tr '[:upper:]' '[:lower:]')" in 0|false|no) tls_default=n ;; esac
-  local tls; ask_yes tls "Connect over HTTPS (ClickHouse Cloud: yes)?" "$tls_default"
-  if [ "$tls" = y ]; then secure=true; port=${port:-8443}; else secure=false; port=${port:-8123}; fi
-  [ "$secure" = true ] && [ "$port" = 8123 ] && port=8443
-  [ "$secure" = false ] && [ "$port" = 8443 ] && port=8123
-
-  ask port "Port" "$port"
-  ask user "User" "$user"
-  ask_secret password "Password" "$password"
-  ask db "Database to load into" "$db"
+  if [ "$dbtype" = clickhouse ]; then
+    local tls_default=y
+    [ "$is_local" = y ] && tls_default=n
+    case "$(printf '%s' "$secure" | tr '[:upper:]' '[:lower:]')" in 0|false|no) tls_default=n ;; esac
+    local tls; ask_yes tls "Connect over HTTPS (ClickHouse Cloud: yes)?" "$tls_default"
+    if [ "$tls" = y ]; then secure=true; port=${port:-8443}; else secure=false; port=${port:-8123}; fi
+    [ "$secure" = true ] && [ "$port" = 8123 ] && port=8443
+    [ "$secure" = false ] && [ "$port" = 8443 ] && port=8123
+    ask port "Port" "$port"
+    ask user "User" "$user"
+    ask_secret password "Password" "$password"
+    ask db "Database to load into" "$db"
+  else
+    ask port "Port" "${port:-5432}"
+    ask db "Database" "$db"
+    ask user "User" "$user"
+    ask_secret password "Password" "$password"
+    [ "$is_local" = n ] && [ "$sslmode" = prefer ] && sslmode=require
+    echo "  SSL: require for cloud databases (RDS, Cloud SQL, Azure, Supabase ...), disable for a local one."
+    while :; do
+      ask sslmode "SSL mode (disable / prefer / require / verify-full)" "$sslmode"
+      case "$sslmode" in disable|allow|prefer|require|verify-ca|verify-full) break ;; esac
+      echo "  Enter one of: disable, prefer, require, verify-full."
+    done
+    ask schema "Schema to load into (created if missing)" "$schema"
+  fi
 
   echo
   say "Formula 1 account (optional)"
@@ -106,21 +156,33 @@ configure() {
   fi
 
   umask 077
-  cat > .env <<EOF
-# Written by ./install.sh --configure. Edit by hand or re-run it. Git-ignored; see .env.example.
-CLICKHOUSE_HOST=$(q "$host")
-CLICKHOUSE_SECURE=$(q "$secure")
-CLICKHOUSE_PORT=$(q "$port")
-CLICKHOUSE_USER=$(q "$user")
-CLICKHOUSE_PASSWORD=$(q "$password")
-CLICKHOUSE_DB=$(q "$db")
-
-F1_USERNAME=$(q "$f1_user")
-F1_PASSWORD=$(q "$f1_pass")
-
-OPENF1_USERNAME=$(q "$of1_user")
-OPENF1_PASSWORD=$(q "$of1_pass")
-EOF
+  {
+    echo "# Written by ./install.sh --configure. Edit by hand or re-run it. Git-ignored; see .env.example."
+    echo "DB_TYPE=$(q "$dbtype")"
+    echo
+    if [ "$dbtype" = clickhouse ]; then
+      echo "CLICKHOUSE_HOST=$(q "$host")"
+      echo "CLICKHOUSE_SECURE=$(q "$secure")"
+      echo "CLICKHOUSE_PORT=$(q "$port")"
+      echo "CLICKHOUSE_USER=$(q "$user")"
+      echo "CLICKHOUSE_PASSWORD=$(q "$password")"
+      echo "CLICKHOUSE_DB=$(q "$db")"
+    else
+      echo "PGHOST=$(q "$host")"
+      echo "PGPORT=$(q "$port")"
+      echo "PGDATABASE=$(q "$db")"
+      echo "PGUSER=$(q "$user")"
+      echo "PGPASSWORD=$(q "$password")"
+      echo "PGSSLMODE=$(q "$sslmode")"
+      echo "F1_SCHEMA=$(q "$schema")"
+    fi
+    echo
+    echo "F1_USERNAME=$(q "$f1_user")"
+    echo "F1_PASSWORD=$(q "$f1_pass")"
+    echo
+    echo "OPENF1_USERNAME=$(q "$of1_user")"
+    echo "OPENF1_PASSWORD=$(q "$of1_pass")"
+  } > .env
   chmod 600 .env
   echo
   say "Saved to .env"
@@ -131,24 +193,16 @@ EOF
 check_connection() {
   [ -f .env ] || fail "No .env file. Run ./install.sh first."
   set -a; . ./.env; set +a
-  [ -n "${CLICKHOUSE_HOST:-}" ] && [ "${CLICKHOUSE_HOST}" != "$PLACEHOLDER_HOST" ] \
-    || fail "No ClickHouse host in .env. Run ./install.sh --configure"
-  say "Testing connection to ${CLICKHOUSE_HOST}:${CLICKHOUSE_PORT:-default port} as ${CLICKHOUSE_USER:-default}"
-  if ! "$PY" - <<'EOF'
-import os, sys, clickhouse_connect
-secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
-try:
-    c = clickhouse_connect.get_client(
-        host=os.environ["CLICKHOUSE_HOST"], port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
-        username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
-    print(f"    connected: ClickHouse {c.server_version}")
-except Exception as e:
-    sys.exit(f"    connection failed: {e}")
-EOF
-  then
-    fail "Could not connect. Fix the details with ./install.sh --configure (or edit .env), then ./install.sh --check"
+  if [ "${DB_TYPE:-clickhouse}" = postgres ]; then
+    [ -n "${PGHOST:-}" ] || fail "No PostgreSQL host in .env. Run ./install.sh --configure"
+    say "Testing connection to PostgreSQL ${PGHOST}:${PGPORT:-5432}/${PGDATABASE:-} as ${PGUSER:-}"
+  else
+    [ -n "${CLICKHOUSE_HOST:-}" ] && [ "${CLICKHOUSE_HOST}" != "$PLACEHOLDER_HOST" ] \
+      || fail "No ClickHouse host in .env. Run ./install.sh --configure"
+    say "Testing connection to ClickHouse ${CLICKHOUSE_HOST}:${CLICKHOUSE_PORT:-default port} as ${CLICKHOUSE_USER:-default}"
   fi
+  "$PY" db.py check \
+    || fail "Could not connect. Fix the details with ./install.sh --configure (or edit .env), then ./install.sh --check"
   say "Ready. Next: ./load.sh quick"
 }
 
@@ -163,7 +217,7 @@ case "${1:-}" in
     if [ -x "$PY" ]; then check_connection; else say "Next: ./install.sh"; fi
     exit 0 ;;
   "") ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
 
 # 1. Python 3.10 or newer
