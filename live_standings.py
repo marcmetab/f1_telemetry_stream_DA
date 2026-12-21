@@ -110,14 +110,14 @@ VIEWS = [
                argMax(driver_full, start_utc)   AS driver_full,
                argMax(team, start_utc)          AS team,
                argMax(team_color, start_utc)    AS team_color,
-               groupUniqArray(team)             AS teams,
+               groupUniqArray(sp.team)          AS teams,   -- sp.: not the argMax alias above
                sum(pts)                                                        AS points,
                countIf(session_name = 'Race' AND finish_position = 1)          AS wins,
                countIf(session_name = 'Race' AND finish_position <= 3)         AS podiums,
                countIf(session_name = 'Sprint' AND finish_position = 1)        AS sprint_wins,
                countIf(session_name = 'Race')                                  AS races,
                max(round)                                                      AS last_round
-        FROM {DB}.v_session_points
+        FROM {DB}.v_session_points AS sp
         GROUP BY year, driver)""",
 
     f"""CREATE OR REPLACE VIEW {DB}.v_constructor_standings AS
@@ -152,8 +152,10 @@ VIEWS = [
     # ---------------------------------------------------------------- live
     f"""CREATE OR REPLACE VIEW {DB}.v_live_driver_standings AS
     WITH
-    cur AS (SELECT live_session_key, year, session_type, event_name, status, start_utc,
-                   laps_completed, total_laps, updated_at
+    -- plain String (not LowCardinality) so the scalar subqueries below return NULL instead of
+    -- erroring when no live session has been streamed yet; the view then returns no rows
+    cur AS (SELECT live_session_key, year, CAST(session_type AS String) AS session_type, event_name,
+                   CAST(status AS String) AS status, start_utc, laps_completed, total_laps, updated_at
             FROM {DB}.live_session FINAL ORDER BY updated_at DESC LIMIT 1),
     base AS (SELECT p.driver AS driver,
                     argMax(p.driver_number, p.start_utc) AS base_number,
@@ -240,10 +242,11 @@ VIEWS = [
 
 def connect():
     host = os.environ.get("CLICKHOUSE_HOST") or sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
+    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
     return clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443)),
+        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
         username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=True)
+        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
 
 
 def setup(ch):
