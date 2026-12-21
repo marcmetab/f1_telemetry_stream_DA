@@ -17,10 +17,36 @@ Loads Formula 1 data from [FastF1](https://docs.fastf1.dev/) (timing, telemetry,
 ```bash
 git clone https://github.com/marcmetab/f1_telemetry_stream_DA.git
 cd f1_telemetry_stream_DA
-./install.sh              # creates .venv, installs requirements, creates .env
-# edit .env: CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD
-./install.sh --check      # tests the connection
+./install.sh
 ```
+
+`install.sh` creates a Python virtual environment, installs the requirements, asks for your
+credentials, saves them in `.env` and tests the ClickHouse connection.
+
+### Credentials
+
+Have your ClickHouse details ready before you run it. In ClickHouse Cloud, open your service, click
+**Connect** and choose **HTTPS**. You can paste the URL it shows as the host.
+
+| Setting | Required | What to enter |
+|---|---|---|
+| Host | Yes | Your ClickHouse host, e.g. `abc123.us-west-2.aws.clickhouse.cloud`, or `localhost` |
+| HTTPS | Yes | Yes for ClickHouse Cloud (port 8443); no for a local ClickHouse without TLS (port 8123) |
+| User, password | Yes | A ClickHouse user that can create databases and tables (Cloud: `default` and its password) |
+| Database | Yes | Where the data goes; default `f1` |
+| Formula 1 account | No | Lets FastF1 sign in to Formula 1 when it can't otherwise get timing data |
+| OpenF1 account | No | Paid; only for real live data with `live_standings.py openf1` |
+
+Passwords are typed hidden. Credentials are saved in `.env` in the repo folder, which is readable only
+by you and ignored by git. To change them:
+
+```bash
+./install.sh --configure  # asks again; press Enter to keep a current value
+./install.sh --check      # tests the connection only
+```
+
+You can also edit `.env` by hand; `.env.example` lists every setting. Without a terminal (e.g. in CI),
+`install.sh` copies `.env.example` to `.env` for you to fill in.
 
 ## Load data
 
@@ -42,8 +68,7 @@ Each load also builds the driver table and creates the standings and mimic-strea
 so the app has everything it queries. To redo only that step: `./load.sh views`.
 
 If sessions fail with "The data you are trying to access has not been loaded yet", FastF1 couldn't get
-timing data from Formula 1. Add a Formula 1 account as `F1_USERNAME` and `F1_PASSWORD` in `.env`, or try
-again later.
+timing data from Formula 1. Add a Formula 1 account with `./install.sh --configure`, or try again later.
 
 Loads resume. Sessions already loaded are skipped, so you can stop with Ctrl-C and run the same
 command again. Failed sessions are retried on the next run; `./load.sh status` lists them.
