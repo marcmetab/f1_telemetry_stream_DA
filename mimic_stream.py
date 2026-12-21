@@ -13,11 +13,12 @@ it exactly like a live feed (~4 Hz per car, 20 cars).
                                                                               │
                                                      Metabase data app polls the v_mimic_* views
 
-Creates in ClickHouse (database f1, override with CLICKHOUSE_DB):
+Creates in ClickHouse or PostgreSQL (database / schema f1, see db.py):
   Tables
     mimic_session        the session being streamed: status, progress, speed (latest row wins)
     mimic_telemetry      every streamed sample (append-only, 1-day TTL)
     mimic_latest         latest sample per driver, kept up to date by mimic_latest_mv
+                         (PostgreSQL: upserted by this script with every batch)
   Views (what the app polls)
     v_mimic_status       one row: session, status, lap, progress, seconds since last data
     v_mimic_leaderboard  one row per driver: position, lap, speed, gear, drs, x/y, team colour
@@ -32,8 +33,8 @@ Modes
   python mimic_stream.py stream --session-id 2024215 --from-lap 60 --loop
   python mimic_stream.py clear                                    # empty the mimic tables
 
-Env:  CLICKHOUSE_HOST, CLICKHOUSE_PASSWORD (+ CLICKHOUSE_USER, CLICKHOUSE_PORT, CLICKHOUSE_DB)
-Deps: pip install clickhouse-connect pandas
+Env:  DB_TYPE and the connection settings in db.py (./install.sh writes them to .env)
+Deps: pip install -r requirements.txt
 """
 from __future__ import annotations
 
@@ -44,13 +45,13 @@ import os
 import sys
 import time
 
-import clickhouse_connect
 import pandas as pd
 
-DB = os.environ.get("CLICKHOUSE_DB", "f1")
+from db import DB, FINAL, KIND, connect
+
 log = logging.getLogger("mimic")
 
-FETCH_WINDOW_MS = 60_000       # how much source data (session time) to pull from ClickHouse at once
+FETCH_WINDOW_MS = 60_000       # how much source data (session time) to pull from the database at once
 STATUS_EVERY_S = 5             # how often mimic_session gets a progress update
 ASYNC = {"async_insert": 1, "wait_for_async_insert": 0}
 
@@ -103,7 +104,7 @@ TABLES = [
     FROM {DB}.mimic_telemetry""",
 ]
 
-CURRENT = f"(SELECT session_key FROM {DB}.mimic_session FINAL ORDER BY started_at DESC LIMIT 1)"
+CURRENT = f"(SELECT session_key FROM {DB}.mimic_session {FINAL} ORDER BY started_at DESC LIMIT 1)"
 
 VIEWS = [
     f"""CREATE OR REPLACE VIEW {DB}.v_mimic_status AS
@@ -151,20 +152,66 @@ VIEWS = [
     GROUP BY second ORDER BY second""",
 ]
 
+# PostgreSQL versions of VIEWS: same names and columns. mimic_latest is a table upserted by the streamer
+# (no materialized view), and old samples are removed by `clear` at the start of every stream (no TTL).
+PG_COLOR = ("CASE WHEN coalesce(r.team_color, '') = '' THEN '#888888' WHEN r.team_color LIKE '#%' "
+            "THEN r.team_color ELSE '#' || r.team_color END")
+
+PG_EXTRA = [   # indexes for the views' polling queries
+    f"CREATE INDEX IF NOT EXISTS mimic_telemetry_ingest_idx ON {DB}.mimic_telemetry (ingest_ts)",
+    f"CREATE INDEX IF NOT EXISTS mimic_telemetry_recent_idx ON {DB}.mimic_telemetry (session_key, event_ts)",
+]
+
+PG_VIEWS = [
+    f"""CREATE OR REPLACE VIEW {DB}.v_mimic_status AS
+    SELECT s.session_key AS session_key, s.session_id, s.year, s.event_name, s.session_name, s.speed, s.status,
+           s.current_lap, s.total_laps, round(s.progress::numeric, 3) AS progress, s.rows_sent,
+           s.started_at, s.updated_at,
+           d.last_data_ts AS last_data_ts,
+           extract(epoch FROM now() - d.last_data_ts)::float8 AS seconds_since_data
+    FROM (SELECT * FROM {DB}.mimic_session ORDER BY started_at DESC LIMIT 1) AS s
+    LEFT JOIN LATERAL (SELECT max(ingest_ts) AS last_data_ts FROM {DB}.mimic_telemetry AS t
+                       WHERE t.ingest_ts > now() - INTERVAL '1 day') AS d ON true""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_mimic_leaderboard AS
+    SELECT CASE WHEN l.position = 0 THEN 99 ELSE l.position END AS position,
+           l.driver_number AS driver_number,
+           r.abbreviation AS driver, r.full_name AS driver_full,
+           coalesce(r.team_name, '') AS team,
+           {PG_COLOR} AS team_color,
+           l.lap AS lap, l.speed AS speed, l.gear AS gear, l.rpm AS rpm, l.throttle AS throttle,
+           l.brake AS brake, l.drs >= 10 AS drs_open, l.x AS x, l.y AS y,
+           l.event_ts AS last_update,
+           extract(epoch FROM now() - l.event_ts)::float8 AS seconds_since_update,
+           l.session_key AS session_key
+    FROM (SELECT * FROM {DB}.mimic_latest WHERE session_key = {CURRENT}) AS l
+    LEFT JOIN {DB}.results AS r
+           ON r.session_id = l.session_id AND r.driver_number = l.driver_number
+    ORDER BY 1, 3""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_mimic_recent AS
+    SELECT t.event_ts AS event_ts, t.driver_number AS driver_number, r.abbreviation AS driver,
+           {PG_COLOR} AS team_color,
+           t.lap AS lap, t.position AS position, t.speed AS speed, t.gear AS gear,
+           t.throttle AS throttle, t.brake AS brake, t.x AS x, t.y AS y
+    FROM {DB}.mimic_telemetry AS t
+    LEFT JOIN {DB}.results AS r
+           ON r.session_id = t.session_id AND r.driver_number = t.driver_number
+    WHERE t.session_key = {CURRENT} AND t.event_ts > now() - INTERVAL '2 minutes'
+    ORDER BY t.driver_number, t.event_ts""",
+
+    f"""CREATE OR REPLACE VIEW {DB}.v_mimic_throughput AS
+    SELECT date_trunc('second', ingest_ts) AS second, count(*) AS rows
+    FROM {DB}.mimic_telemetry
+    WHERE ingest_ts > now() - INTERVAL '5 minutes'
+    GROUP BY 1 ORDER BY 1""",
+]
+
 # --------------------------------------------------------------------------- helpers
 
 
-def connect():
-    host = os.environ.get("CLICKHOUSE_HOST") or sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
-    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
-    return clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
-        username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
-
-
 def setup(ch):
-    for sql in TABLES + VIEWS:
+    for sql in TABLES + (PG_EXTRA + PG_VIEWS if KIND == "postgres" else VIEWS):
         ch.command(sql)
     log.info("mimic tables and views ready in %s", DB)
 
@@ -182,9 +229,9 @@ def clear(ch):
 def list_sessions(ch):
     rows = ch.query(f"""
         SELECT s.session_id, s.year, s.event_name, s.session_name, t.n
-        FROM (SELECT * FROM {DB}.sessions FINAL WHERE session_name IN ('Race', 'Sprint')) AS s
-        INNER JOIN (SELECT session_id, count() AS n FROM {DB}.car_telemetry GROUP BY session_id) AS t
-              USING session_id
+        FROM (SELECT * FROM {DB}.sessions {FINAL} WHERE session_name IN ('Race', 'Sprint')) AS s
+        INNER JOIN (SELECT session_id, count(*) AS n FROM {DB}.car_telemetry GROUP BY session_id) AS t
+              USING (session_id)
         ORDER BY s.session_id""").result_rows
     print(f"{'session_id':>10}  {'year':4}  {'session':7}  {'samples':>9}  event")
     for sid, year, event, sname, n in rows:
@@ -195,7 +242,7 @@ class Session:
     """Everything about the source race needed to replay it."""
 
     def __init__(self, ch, session_id: int, from_lap: int):
-        s = ch.query(f"SELECT year, event_name, session_name FROM {DB}.sessions FINAL "
+        s = ch.query(f"SELECT year, event_name, session_name FROM {DB}.sessions {FINAL} "
                      f"WHERE session_id = {session_id}").result_rows
         if not s:
             sys.exit(f"session {session_id} not found in {DB}.sessions (try: python mimic_stream.py list)")
@@ -203,8 +250,8 @@ class Session:
         self.year, self.event, self.name = s[0]
 
         laps = ch.query_df(f"""
-            SELECT driver_number, lap_number, lap_start_ms, lap_end_ms, toUInt8(ifNull(position, 0)) AS position
-            FROM {DB}.laps FINAL WHERE session_id = {session_id} AND lap_end_ms IS NOT NULL
+            SELECT driver_number, lap_number, lap_start_ms, lap_end_ms, coalesce(position, 0) AS position
+            FROM {DB}.laps {FINAL} WHERE session_id = {session_id} AND lap_end_ms IS NOT NULL
             ORDER BY lap_end_ms""")
         if laps.empty:
             sys.exit(f"no laps loaded for session {session_id}")
@@ -217,27 +264,30 @@ class Session:
         self.laps = laps[["driver_number", "lap_number", "lap_end_ms", "position"]].astype(
             {"driver_number": "int64", "lap_end_ms": "int64"})
 
-        grid = ch.query(f"SELECT driver_number, toUInt8(ifNull(grid_position, 0)) FROM {DB}.results FINAL "
+        grid = ch.query(f"SELECT driver_number, coalesce(grid_position, 0) FROM {DB}.results {FINAL} "
                         f"WHERE session_id = {session_id}").result_rows
         self.grid = {int(d): int(g) for d, g in grid}
 
     def fetch(self, ch, a_ms: int, b_ms: int) -> pd.DataFrame:
         """Telemetry samples with session_time in [a, b), joined to the nearest earlier X/Y/Z
         position and the last completed lap (for lap number + race position)."""
-        df = ch.query_df(f"""
-            SELECT c.driver_number AS driver_number, c.session_time_ms AS session_time_ms,
-                   c.speed AS speed, c.rpm AS rpm, c.gear AS gear, c.throttle AS throttle,
-                   c.brake AS brake, c.drs AS drs, p.x AS x, p.y AS y, p.z AS z
-            FROM (SELECT driver_number, session_time_ms, speed, rpm, gear, throttle, brake, drs
-                  FROM {DB}.car_telemetry
-                  WHERE session_id = {self.id} AND session_time_ms >= {a_ms} AND session_time_ms < {b_ms}) AS c
-            ASOF LEFT JOIN
-                 (SELECT driver_number, session_time_ms, x, y, z FROM {DB}.position_data
-                  WHERE session_id = {self.id} AND session_time_ms >= {a_ms - 5000} AND session_time_ms < {b_ms}) AS p
-            ON c.driver_number = p.driver_number AND c.session_time_ms >= p.session_time_ms
+        car = ch.query_df(f"""
+            SELECT driver_number, session_time_ms, speed, rpm, gear, throttle, brake, drs
+            FROM {DB}.car_telemetry
+            WHERE session_id = {self.id} AND session_time_ms >= {a_ms} AND session_time_ms < {b_ms}
             ORDER BY session_time_ms""")
-        if df.empty:
-            return df
+        if car.empty:
+            return car
+        pos = ch.query_df(f"""
+            SELECT driver_number, session_time_ms, x, y, z FROM {DB}.position_data
+            WHERE session_id = {self.id} AND session_time_ms >= {a_ms - 5000} AND session_time_ms < {b_ms}
+            ORDER BY session_time_ms""")
+        key = {"driver_number": "int64", "session_time_ms": "int64"}
+        car, pos = car.astype(key), pos.astype(key)
+        # nearest earlier position sample per driver (as-of join); no sample -> 0, as ClickHouse did
+        df = pd.merge_asof(car.sort_values("session_time_ms"), pos.sort_values("session_time_ms"),
+                           on="session_time_ms", by="driver_number", direction="backward")
+        df[["x", "y", "z"]] = df[["x", "y", "z"]].astype(float).fillna(0.0)
         df = df.astype({"driver_number": "int64", "session_time_ms": "int64"})
         df = pd.merge_asof(df.sort_values("session_time_ms"), self.laps,
                            left_on="session_time_ms", right_on="lap_end_ms",
@@ -298,6 +348,9 @@ def stream_once(ch, src: Session, speed: float, tick: float) -> bool:
                     batch["session_key"] = key
                     batch["session_id"] = src.id
                     ch.insert_df(f"{DB}.mimic_telemetry", batch[OUT_COLS], settings=ASYNC)
+                    if KIND == "postgres":
+                        latest = batch.sort_values("event_ts").groupby("driver_number").tail(1)
+                        ch.insert_df(f"{DB}.mimic_latest", latest[OUT_COLS])
                     rows_sent += len(batch)
                     lap = int(batch.lap.max())
             sent_to = target

@@ -8,7 +8,7 @@ Sources
   Jolpica (Ergast successor):      date of birth, nationality, permanent number,
                                    Wikipedia URL, final championship standings
 
-Usage (same env vars as f1_to_clickhouse.py):
+Usage (same settings as f1_to_clickhouse.py: ClickHouse or PostgreSQL, see db.py):
   python build_driver_table.py                 # 2024
   python build_driver_table.py --season 2023   # any other season, adds rows alongside
 """
@@ -24,9 +24,9 @@ import time
 import pandas as pd
 import requests
 import fastf1
-import clickhouse_connect
 
-DB = os.environ.get("CLICKHOUSE_DB", "f1")
+from db import DB, connect
+
 JOLPICA = "https://api.jolpi.ca/ergast/f1"
 log = logging.getLogger("driver")
 
@@ -212,12 +212,7 @@ def main():
     os.makedirs(args.cache, exist_ok=True)
     fastf1.Cache.enable_cache(args.cache)
 
-    host = os.environ.get("CLICKHOUSE_HOST") or sys.exit("Set CLICKHOUSE_HOST and CLICKHOUSE_PASSWORD first.")
-    secure = os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no")
-    client = clickhouse_connect.get_client(
-        host=host, port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if secure else 8123)),
-        username=os.environ.get("CLICKHOUSE_USER", "default"),
-        password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=secure)
+    client = connect()
 
     res = fetch_race_results(args.season)
     bio, standings = fetch_jolpica(args.season)

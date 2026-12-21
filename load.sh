@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# load.sh - load F1 data into ClickHouse and set up everything the Metabase data app queries.
+# load.sh - load F1 data into ClickHouse or PostgreSQL and set up everything the Metabase data app queries.
 #
-#   ./load.sh quick              one race (2024 Sao Paulo GP, qualifying + race, with telemetry)  ~5-10 min
-#   ./load.sh season 2024        one full season: qualifying, sprints and races, with telemetry    ~1-2 h
+#   ./load.sh quick                    one race: 2024 Sao Paulo GP, qualifying + race, with telemetry
+#   ./load.sh races 2024 Monaco Monza  qualifying + race for the races you name (any number)
+#   ./load.sh season 2024              a full season: qualifying, sprints and races, with telemetry
 #   ./load.sh season 2024 --no-telemetry   same, without car/position telemetry (much faster, smaller)
-#   ./load.sh full               2018 to today, every session, plus team radio                     many hours
-#   ./load.sh views              (re)create driver table, standings views and mimic stream tables only
+#   ./load.sh full                     2018 to today, every session, plus team radio
+#   ./load.sh views                    (re)create driver table, standings views and mimic stream tables only
 #   ./load.sh stream [SESSION_ID] [SPEED]   replay a loaded race as a live feed (default 2024215, 5x)
-#   ./load.sh status             what is loaded so far
+#   ./load.sh status                   what is loaded so far, and how big it is
 #
+# Every load first shows what it will load and an estimate of its size, then asks before loading.
+#   --estimate   only show the estimate          -y, --yes   load without asking
 # Loads resume: sessions already loaded are skipped, so you can stop with Ctrl-C and run again.
-# Extra flags after the preset are passed to the loader, e.g. ./load.sh season 2023 --radio
+# Other flags after the preset go to the loader, e.g. ./load.sh season 2023 --radio
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,23 +26,28 @@ fail() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 [ -x "$PY" ] || fail "Run ./install.sh first."
 [ -f .env ]  || fail "No .env file. Run ./install.sh first."
 set -a; . ./.env; set +a
-[ -n "${CLICKHOUSE_HOST:-}" ] || fail "Set CLICKHOUSE_HOST in .env"
+if [ "${DB_TYPE:-clickhouse}" = postgres ]; then
+  [ -n "${PGHOST:-}" ] || fail "No PostgreSQL host in .env. Run ./install.sh --configure"
+  DB_NAME="PostgreSQL"
+else
+  [ -n "${CLICKHOUSE_HOST:-}" ] || fail "No ClickHouse host in .env. Run ./install.sh --configure"
+  DB_NAME="ClickHouse"
+fi
 
-# Seasons that have finished races, for the driver table and standings
-seasons_loaded() {
-  "$PY" - <<'EOF'
-import os, clickhouse_connect
-c = clickhouse_connect.get_client(host=os.environ["CLICKHOUSE_HOST"], port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no") else 8123)),
-    username=os.environ.get("CLICKHOUSE_USER", "default"), password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no"))
-db = os.environ.get("CLICKHOUSE_DB", "f1")
-print(" ".join(str(r[0]) for r in c.query(
-    f"SELECT DISTINCT year FROM {db}.sessions FINAL WHERE session_name = 'Race' ORDER BY year").result_rows))
-EOF
-}
+# split our own flags from the ones passed to the loader
+YES=n; ESTIMATE_ONLY=n; ARGS=()
+for a in "$@"; do
+  case "$a" in
+    -y|--yes)   YES=y ;;
+    --estimate) ESTIMATE_ONLY=y ;;
+    *)          ARGS+=("$a") ;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
 
 setup_app_objects() {
   local seasons
-  seasons=$(seasons_loaded)
+  seasons=$("$PY" db.py seasons)
   [ -n "$seasons" ] || fail "No races loaded yet. Run ./load.sh quick (or season YEAR) first."
   for y in $seasons; do
     say "Building driver table for $y"
@@ -51,46 +59,56 @@ setup_app_objects() {
   "$PY" mimic_stream.py setup
 }
 
-status() {
-  "$PY" - <<'EOF'
-import os, clickhouse_connect
-c = clickhouse_connect.get_client(host=os.environ["CLICKHOUSE_HOST"], port=int(os.environ.get("CLICKHOUSE_PORT", 8443 if os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no") else 8123)),
-    username=os.environ.get("CLICKHOUSE_USER", "default"), password=os.environ.get("CLICKHOUSE_PASSWORD", ""), secure=os.environ.get("CLICKHOUSE_SECURE", "true").lower() not in ("0", "false", "no"))
-db = os.environ.get("CLICKHOUSE_DB", "f1")
-print("Sessions by load status:")
-for s, n in c.query(f"SELECT status, count() FROM {db}.load_log FINAL GROUP BY status ORDER BY status").result_rows:
-    print(f"  {s:<10} {n}")
-print("\nTables:")
-for t, rows, size in c.query(f"""SELECT table, sum(rows), formatReadableSize(sum(bytes_on_disk))
-    FROM system.parts WHERE database = '{db}' AND active GROUP BY table ORDER BY sum(rows) DESC""").result_rows:
-    print(f"  {t:<28} {rows:>14,} rows  {size}")
-failed = c.query(f"SELECT session_id, detail FROM {db}.load_log FINAL WHERE status = 'failed' LIMIT 10").result_rows
-if failed:
-    print("\nFailed sessions (re-run the same load to retry):")
-    for sid, d in failed:
-        print(f"  {sid}  {d[:120]}")
-EOF
+# load "what" loader-args... : show the estimate, ask, load, then set up the app objects
+load() {
+  local what=$1; shift
+  say "Checking what $what would load into $DB_NAME ..."
+  local est
+  est=$("$PY" "$LOADER" "$@" --estimate 2>&1) || { echo "$est"; fail "Could not plan the load."; }
+  echo "$est" | grep -v -E ' (INFO|WARNING) |^(req|core|_api|logger|transport|tokens|events) |Warning|warnings.warn'
+  if echo "$est" | grep -q "Nothing to load"; then
+    [ "$ESTIMATE_ONLY" = y ] && return
+    say "Making sure the app's tables and views are up to date"
+    setup_app_objects
+    return
+  fi
+  [ "$ESTIMATE_ONLY" = y ] && return
+  if [ "$YES" != y ]; then
+    if [ -t 0 ]; then
+      local reply
+      read -r -p "Load this now? (y/N): " reply
+      case "$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]')" in y|yes) ;; *) say "Nothing loaded."; exit 0 ;; esac
+    else
+      fail "Not a terminal, so can't ask. Re-run with --yes to load the above."
+    fi
+  fi
+  say "Loading $what"
+  "$PY" "$LOADER" "$@"
+  setup_app_objects
 }
 
 cmd=${1:-}; shift || true
 case "$cmd" in
   quick)
-    say "Loading 2024 Sao Paulo GP: qualifying + race, with telemetry"
-    "$PY" "$LOADER" --years 2024 --events Paulo --sessions Q R "$@"
-    setup_app_objects
-    say "Done. Try the live feed with: ./load.sh stream 2024215"
+    load "the 2024 Sao Paulo GP (qualifying + race, with telemetry)" \
+      --years 2024 --events Paulo --sessions Q R "$@"
+    [ "$ESTIMATE_ONLY" = y ] || say "Done. Try the live feed with: ./load.sh stream 2024215"
+    ;;
+  races)
+    year=${1:-}; [ -n "$year" ] && [ $# -ge 2 ] || fail "Usage: ./load.sh races YEAR EVENT [EVENT ...]   e.g. ./load.sh races 2024 Monaco Monza"
+    shift
+    events=(); extra=()
+    for a in "$@"; do if [[ "$a" == -* ]] || [ ${#extra[@]} -gt 0 ]; then extra+=("$a"); else events+=("$a"); fi; done
+    load "qualifying + race for ${events[*]} $year" \
+      --years "$year" --events "${events[@]}" --sessions Q R ${extra[@]+"${extra[@]}"}
     ;;
   season)
     year=${1:-}; [ -n "$year" ] || fail "Usage: ./load.sh season YEAR [loader flags]"; shift
-    say "Loading $year season: qualifying, sprint qualifying, sprints and races"
-    "$PY" "$LOADER" --years "$year" --sessions Q SQ SS S R "$@"
-    setup_app_objects
+    load "the $year season (qualifying, sprint qualifying, sprints and races)" \
+      --years "$year" --sessions Q SQ SS S R "$@"
     ;;
   full)
-    say "Loading 2018 to today, every session, with team radio. This takes many hours"
-    say "and tens of GB in ClickHouse. Ctrl-C to stop; re-run to resume."
-    "$PY" "$LOADER" --years "2018-$(date +%Y)" --radio "$@"
-    setup_app_objects
+    load "2018 to today (every session, with team radio)" --years "2018-$(date +%Y)" --radio "$@"
     ;;
   views)
     setup_app_objects
@@ -101,10 +119,10 @@ case "$cmd" in
     "$PY" mimic_stream.py stream --session-id "$sid" --speed "$speed"
     ;;
   status)
-    status
+    "$PY" db.py status
     ;;
   *)
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac
